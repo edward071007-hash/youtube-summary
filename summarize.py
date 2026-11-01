@@ -117,18 +117,28 @@ def summarize_chapter(program, video, chapter, target_date):
         ]}],
         "generationConfig": {"mediaResolution": "MEDIA_RESOLUTION_LOW"},
     }
-    model = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    for attempt in range(3):
-        try:
-            result = http_post_json(url, body, {"x-goog-api-key": os.environ["GEMINI_API_KEY"]}, timeout=600)
-            return "".join(part.get("text", "") for part in result["candidates"][0]["content"]["parts"]).strip()
-        except urllib.error.HTTPError as error:
-            # 무료 등급 분당 한도(429)나 일시 장애면 1분 쉬고 다시
-            if error.code in (429, 500, 503) and attempt < 2:
-                time.sleep(60)
-                continue
-            raise RuntimeError(f"HTTP {error.code}: {error.read().decode('utf-8')[:300]}")
+    # 무료 등급은 모델별 하루 요청 수(20회)가 따로라, 앞 모델이 막히면 다음 모델로 넘어간다
+    models = [os.environ.get("GEMINI_MODEL", "gemini-flash-latest"), "gemini-3.5-flash-lite"]
+    last_error = ""
+    for model in models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        for attempt in range(2):
+            try:
+                result = http_post_json(url, body, {"x-goog-api-key": os.environ["GEMINI_API_KEY"]}, timeout=600)
+                return "".join(part.get("text", "") for part in result["candidates"][0]["content"]["parts"]).strip()
+            except urllib.error.HTTPError as error:
+                detail = error.read().decode("utf-8")
+                last_error = f"HTTP {error.code}"
+                print(f"Gemini 오류({model}) HTTP {error.code}: {detail[:500]}", file=sys.stderr)
+                # 하루 한도면 기다려도 소용없으니 바로 다음 모델로
+                if error.code == 429 and "PerDay" in detail:
+                    break
+                # 분당 한도(429)나 일시 장애(500·503)면 1분 쉬고 한 번 더
+                if error.code in (429, 500, 503) and attempt == 0:
+                    time.sleep(60)
+                    continue
+                break
+    raise RuntimeError(last_error)
 
 
 def build_messages(program, video, target_date, summaries):
@@ -187,7 +197,7 @@ def main():
         try:
             summary = summarize_chapter(program, video, chapter, target_date)
         except Exception as error:
-            summary = f"(요약 실패: {error})"
+            summary = f"(요약 실패: {error}. 영상에서 직접 확인해 주세요)"
         print(f"요약 완료: {chapter['timestamp']} {chapter['title']}", file=sys.stderr)
         summaries.append((chapter, summary))
 
