@@ -20,8 +20,9 @@ from datetime import date, datetime, timedelta, timezone
 
 CHANNEL_ID = "UCAAvO0ehWox1bbym3rXKBZw"  # @gyeomsonisnothing
 PROGRAMS = {
-    "newsfactory": {"name": "김어준의 겸손은힘들다 뉴스공장", "title_keyword": "김어준의 겸손은힘들다 뉴스공장", "skip_chapters": ["겸손pick"]},
-    "noon": {"name": "12시에 만나요", "title_keyword": "12시에 만나요", "skip_chapters": ["방송시작"]},
+    "newsfactory": {"name": "김어준의 겸손은힘들다 뉴스공장", "title_keyword": "김어준의 겸손은힘들다 뉴스공장", "skip_chapters": ["겸손pick", "스포츠공장", "음악회", "오밀희", "겸손공장"],
+                    "skip_topics": "스포츠, 음악·공연, 요리·음식, 패션, 쇼핑·상품 소개, 건축·인테리어"},
+    "noon": {"name": "12시에 만나요", "title_keyword": "12시에 만나요", "skip_chapters": ["방송시작"], "skip_topics": None},
 }
 KST = timezone(timedelta(hours=9))
 POLL_INTERVAL_SEC = 3 * 60
@@ -95,6 +96,47 @@ def find_video(program, target_date):
     return None
 
 
+def call_gemini(body, models):
+    """앞 모델부터 시도해 응답 텍스트를 돌려준다."""
+    last_error = ""
+    for model in models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        for attempt in range(2):
+            try:
+                result = http_post_json(url, body, {"x-goog-api-key": os.environ["GEMINI_API_KEY"]}, timeout=600)
+                return "".join(part.get("text", "") for part in result["candidates"][0]["content"]["parts"]).strip()
+            except urllib.error.HTTPError as error:
+                detail = error.read().decode("utf-8")
+                last_error = f"HTTP {error.code}"
+                print(f"Gemini 오류({model}) HTTP {error.code}: {detail[:500]}", file=sys.stderr)
+                # 하루 한도면 기다려도 소용없으니 바로 다음 모델로
+                if error.code == 429 and "PerDay" in detail:
+                    break
+                # 분당 한도(429)나 일시 장애(500·503)면 1분 쉬고 한 번 더
+                if error.code in (429, 500, 503) and attempt == 0:
+                    time.sleep(60)
+                    continue
+                break
+    raise RuntimeError(last_error)
+
+
+def pick_skip_topic_chapters(program, video):
+    """설명란을 보고 skip_topics에 해당하는 챕터의 시작 시각을 고른다. 실패하면 아무것도 빼지 않는다."""
+    chapter_list = "\n".join(f"{c['timestamp']} {c['title']}" for c in video["chapters"])
+    prompt = (
+        "다음은 유튜브 방송의 영상 설명란과 챕터 목록이다. 설명란에는 꼭지별로 다룬 주제가 적혀 있다.\n"
+        f"---\n{video['description']}\n---\n챕터 목록:\n{chapter_list}\n---\n"
+        f"주제가 {program['skip_topics']}인 챕터를 골라라. 시사·정치·경제·국제·사회·건강·과학기술 꼭지와 외국인 패널의 생활·문화 이야기는 고르지 않는다.\n"
+        "판단이 애매하면 고르지 않는다. 고른 챕터의 시작 시각만 JSON 문자열 배열로 답하라. 예: [\"02:04:27\"]"
+    )
+    body = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"responseMimeType": "application/json"}}
+    try:
+        return set(json.loads(call_gemini(body, [os.environ.get("GEMINI_MODEL", "gemini-flash-latest"), "gemini-3.5-flash-lite"])))
+    except Exception as error:
+        print(f"챕터 주제 판단 실패, 모두 요약: {error}", file=sys.stderr)
+        return set()
+
+
 def summarize_chapter(program, video, chapter, target_date):
     video_metadata = {"startOffset": f"{chapter['start']}s"}
     if chapter["end"] is not None:
@@ -118,27 +160,7 @@ def summarize_chapter(program, video, chapter, target_date):
         "generationConfig": {"mediaResolution": "MEDIA_RESOLUTION_LOW"},
     }
     # 무료 등급은 모델별 하루 요청 수(20회)가 따로라, 앞 모델이 막히면 다음 모델로 넘어간다
-    models = [os.environ.get("GEMINI_MODEL", "gemini-flash-latest"), "gemini-3.5-flash-lite"]
-    last_error = ""
-    for model in models:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        for attempt in range(2):
-            try:
-                result = http_post_json(url, body, {"x-goog-api-key": os.environ["GEMINI_API_KEY"]}, timeout=600)
-                return "".join(part.get("text", "") for part in result["candidates"][0]["content"]["parts"]).strip()
-            except urllib.error.HTTPError as error:
-                detail = error.read().decode("utf-8")
-                last_error = f"HTTP {error.code}"
-                print(f"Gemini 오류({model}) HTTP {error.code}: {detail[:500]}", file=sys.stderr)
-                # 하루 한도면 기다려도 소용없으니 바로 다음 모델로
-                if error.code == 429 and "PerDay" in detail:
-                    break
-                # 분당 한도(429)나 일시 장애(500·503)면 1분 쉬고 한 번 더
-                if error.code in (429, 500, 503) and attempt == 0:
-                    time.sleep(60)
-                    continue
-                break
-    raise RuntimeError(last_error)
+    return call_gemini(body, [os.environ.get("GEMINI_MODEL", "gemini-flash-latest"), "gemini-3.5-flash-lite"])
 
 
 def build_messages(program, video, target_date, summaries):
@@ -190,9 +212,12 @@ def main():
         time.sleep(POLL_INTERVAL_SEC)
     print(f"찾음: {video['title']} ({video['id']}), 챕터 {len(video['chapters'])}개", file=sys.stderr)
 
+    skip_timestamps = pick_skip_topic_chapters(program, video) if program["skip_topics"] else set()
+    print(f"주제로 뺀 챕터: {sorted(skip_timestamps)}", file=sys.stderr)
+
     summaries = []
     for chapter in video["chapters"]:
-        if any(skip in chapter["title"] for skip in program["skip_chapters"]):
+        if any(skip in chapter["title"] for skip in program["skip_chapters"]) or chapter["timestamp"] in skip_timestamps:
             continue
         try:
             summary = summarize_chapter(program, video, chapter, target_date)
