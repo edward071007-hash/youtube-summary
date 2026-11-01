@@ -1,0 +1,31 @@
+name: 방송 요약
+
+on:
+  schedule:
+    - cron: "5 1 * * 1-5"   # 뉴스공장: 평일 10:05 KST
+    - cron: "15 4 * * 1-5"  # 12시에 만나요: 평일 13:15 KST
+  workflow_dispatch:
+    inputs:
+      program:
+        description: 프로그램
+        type: choice
+        options: [newsfactory, noon]
+        required: true
+      date:
+        description: "날짜 YYYY-MM-DD (비우면 오늘 영상을 기다림)"
+        required: false
+
+jobs:
+  summarize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: 요약 후 텔레그램 전송
+        run: python3 summarize.py "$PROGRAM" ${DATE:+--date "$DATE"}
+        env:
+          PROGRAM: ${{ github.event.schedule == '15 4 * * 1-5' && 'noon' || inputs.program || 'newsfactory' }}
+          DATE: ${{ inputs.date }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}

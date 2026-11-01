@@ -1,0 +1,199 @@
+"""겸손방송국 프로그램 영상을 챕터별로 Gemini에 요약시켜 텔레그램으로 보낸다.
+
+사용법:
+  python summarize.py newsfactory              # 오늘 영상을 기다렸다가 요약·전송
+  python summarize.py noon --date 2026-10-30   # 지난 영상 요약(기다리지 않음)
+  python summarize.py newsfactory --dry-run    # 텔레그램 대신 화면에 출력
+"""
+import argparse
+import html
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import date, datetime, timedelta, timezone
+
+CHANNEL_ID = "UCAAvO0ehWox1bbym3rXKBZw"  # @gyeomsonisnothing
+PROGRAMS = {
+    "newsfactory": {"name": "김어준의 겸손은힘들다 뉴스공장", "title_keyword": "김어준의 겸손은힘들다 뉴스공장", "skip_chapters": ["겸손pick"]},
+    "noon": {"name": "12시에 만나요", "title_keyword": "12시에 만나요", "skip_chapters": ["방송시작"]},
+}
+KST = timezone(timedelta(hours=9))
+POLL_INTERVAL_SEC = 3 * 60
+MAX_WAIT_SEC = 90 * 60
+TELEGRAM_MAX_LEN = 4000
+NS = {"atom": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015", "media": "http://search.yahoo.com/mrss/"}
+CHAPTER_LINE = re.compile(r"^\s*((?:\d{1,2}:)?\d{1,2}:\d{2})\s+(.+?)\s*$")
+
+
+def load_dotenv():
+    """로컬 시험용: 같은 폴더의 .env에서 KEY=VALUE를 읽는다."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    if not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if "=" in line and not line.lstrip().startswith("#"):
+                key, value = line.strip().split("=", 1)
+                os.environ.setdefault(key.strip(), value.strip())
+
+
+def http_get(url):
+    # 유튜브 RSS는 간헐적으로 404·500을 돌려주므로 몇 번 다시 시도한다
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(url, timeout=30) as response:
+                return response.read().decode("utf-8")
+        except urllib.error.URLError:
+            if attempt == 4:
+                raise
+            time.sleep(10)
+
+
+def http_post_json(url, body, headers=None, timeout=60):
+    request = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json", **(headers or {})})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def to_seconds(timestamp):
+    seconds = 0
+    for part in timestamp.split(":"):
+        seconds = seconds * 60 + int(part)
+    return seconds
+
+
+def parse_chapters(description):
+    chapters = []
+    for line in description.splitlines():
+        match = CHAPTER_LINE.match(line)
+        if match:
+            chapters.append({"timestamp": match[1], "start": to_seconds(match[1]), "title": match[2], "end": None})
+    for current, following in zip(chapters, chapters[1:]):
+        current["end"] = following["start"]
+    return chapters
+
+
+def find_video(program, target_date):
+    """RSS에서 해당 날짜 프로그램 영상을 찾는다. 챕터가 아직 없으면 None."""
+    feed = ET.fromstring(http_get(f"https://www.youtube.com/feeds/videos.xml?channel_id={CHANNEL_ID}"))
+    date_pattern = re.compile(rf"{target_date.year}년\s*0?{target_date.month}월\s*0?{target_date.day}일")
+    for entry in feed.findall("atom:entry", NS):
+        title = entry.findtext("atom:title", "", NS)
+        if program["title_keyword"] not in title or not date_pattern.search(title):
+            continue
+        description = entry.findtext("media:group/media:description", "", NS)
+        chapters = parse_chapters(description)
+        if len(chapters) < 2:
+            return None
+        return {"id": entry.findtext("yt:videoId", "", NS), "title": title, "description": description, "chapters": chapters}
+    return None
+
+
+def summarize_chapter(program, video, chapter, target_date):
+    video_metadata = {"startOffset": f"{chapter['start']}s"}
+    if chapter["end"] is not None:
+        video_metadata["endOffset"] = f"{chapter['end']}s"
+    prompt = (
+        f"이 영상은 유튜브 방송 「{program['name']}」 {target_date:%Y-%m-%d} 방송 중 \"{chapter['title']}\" 꼭지 구간이다.\n"
+        "아래 영상 설명란은 출연자 이름과 다룬 주제를 확인하는 참고용이다.\n"
+        f"---\n{video['description']}\n---\n"
+        "이 구간을 보지 않은 사람이 내용을 파악할 수 있도록 한국어로 요약하라.\n"
+        "- 누가 어떤 주장을 했고 그 근거나 사례가 무엇이었는지 담는다.\n"
+        "- 다룬 주제별로 나눠 모든 줄을 글머리표(•)로 시작한다. 전체 5~10줄, 줄 사이에 빈 줄을 넣지 않는다.\n"
+        "- 인사말이나 머리말 없이 첫 줄부터 바로 글머리표로 시작한다.\n"
+        "- 마크다운 기호(*, #)를 쓰지 말고 평문과 글머리표만 쓴다.\n"
+        "- 영상에 나오지 않은 내용을 추측해 넣지 않는다."
+    )
+    body = {
+        "contents": [{"parts": [
+            {"fileData": {"fileUri": f"https://www.youtube.com/watch?v={video['id']}"}, "videoMetadata": video_metadata},
+            {"text": prompt},
+        ]}],
+        "generationConfig": {"mediaResolution": "MEDIA_RESOLUTION_LOW"},
+    }
+    model = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    for attempt in range(3):
+        try:
+            result = http_post_json(url, body, {"x-goog-api-key": os.environ["GEMINI_API_KEY"]}, timeout=600)
+            return "".join(part.get("text", "") for part in result["candidates"][0]["content"]["parts"]).strip()
+        except urllib.error.HTTPError as error:
+            # 무료 등급 분당 한도(429)나 일시 장애면 1분 쉬고 다시
+            if error.code in (429, 500, 503) and attempt < 2:
+                time.sleep(60)
+                continue
+            raise RuntimeError(f"HTTP {error.code}: {error.read().decode('utf-8')[:300]}")
+
+
+def build_messages(program, video, target_date, summaries):
+    header = f"<b>📺 {html.escape(program['name'])}</b> {target_date:%Y-%m-%d}\nhttps://youtu.be/{video['id']}"
+    blocks = []
+    for chapter, summary in summaries:
+        link = f"https://youtu.be/{video['id']}?t={chapter['start']}"
+        blocks.append(f"<b><a href=\"{link}\">{chapter['timestamp']}</a> {html.escape(chapter['title'])}</b>\n{html.escape(summary)}")
+    messages, current = [], header
+    for block in blocks:
+        if len(current) + len(block) + 2 > TELEGRAM_MAX_LEN:
+            messages.append(current)
+            current = block
+        else:
+            current += "\n\n" + block
+    messages.append(current)
+    return messages
+
+
+def send_telegram(text):
+    url = f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage"
+    http_post_json(url, {"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": text, "parse_mode": "HTML", "disable_web_page_preview": True})
+
+
+def main():
+    load_dotenv()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("program", choices=PROGRAMS)
+    parser.add_argument("--date", help="YYYY-MM-DD. 지정하면 기다리지 않는다")
+    parser.add_argument("--dry-run", action="store_true", help="텔레그램 대신 화면에 출력")
+    args = parser.parse_args()
+
+    program = PROGRAMS[args.program]
+    target_date = date.fromisoformat(args.date) if args.date else datetime.now(KST).date()
+    output = print if args.dry_run else send_telegram
+
+    deadline = time.time() + (MAX_WAIT_SEC if args.date is None else 0)
+    last_error = ""
+    while True:
+        try:
+            video = find_video(program, target_date)
+        except urllib.error.URLError as error:
+            video, last_error = None, f"\n(마지막 오류: {error})"
+        if video:
+            break
+        if time.time() >= deadline:
+            output(f"📺 {program['name']} {target_date:%Y-%m-%d}\n챕터가 붙은 영상을 찾지 못했습니다.{last_error}")
+            return
+        time.sleep(POLL_INTERVAL_SEC)
+    print(f"찾음: {video['title']} ({video['id']}), 챕터 {len(video['chapters'])}개", file=sys.stderr)
+
+    summaries = []
+    for chapter in video["chapters"]:
+        if any(skip in chapter["title"] for skip in program["skip_chapters"]):
+            continue
+        try:
+            summary = summarize_chapter(program, video, chapter, target_date)
+        except Exception as error:
+            summary = f"(요약 실패: {error})"
+        print(f"요약 완료: {chapter['timestamp']} {chapter['title']}", file=sys.stderr)
+        summaries.append((chapter, summary))
+
+    for message in build_messages(program, video, target_date, summaries):
+        output(message)
+
+
+if __name__ == "__main__":
+    main()
