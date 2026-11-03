@@ -101,7 +101,7 @@ def call_gemini(body, models):
     last_error = ""
     for model in models:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        for attempt in range(2):
+        for attempt in range(4):
             try:
                 result = http_post_json(url, body, {"x-goog-api-key": os.environ["GEMINI_API_KEY"]}, timeout=600)
                 return "".join(part.get("text", "") for part in result["candidates"][0]["content"]["parts"]).strip()
@@ -112,9 +112,9 @@ def call_gemini(body, models):
                 # 하루 한도면 기다려도 소용없으니 바로 다음 모델로
                 if error.code == 429 and "PerDay" in detail:
                     break
-                # 분당 한도(429)나 일시 장애(500·503)면 1분 쉬고 한 번 더
-                if error.code in (429, 500, 503) and attempt == 0:
-                    time.sleep(60)
+                # 분당 한도(429)나 일시 장애(500·503)면 짧게 쉬고 여러 번 다시 시도
+                if error.code in (429, 500, 503) and attempt < 3:
+                    time.sleep(15)
                     continue
                 break
     raise RuntimeError(last_error)
