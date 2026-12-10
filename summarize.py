@@ -21,8 +21,8 @@ from datetime import date, datetime, timedelta, timezone
 CHANNEL_ID = "UCAAvO0ehWox1bbym3rXKBZw"  # @gyeomsonisnothing
 PROGRAMS = {
     "newsfactory": {"name": "김어준의 겸손은힘들다 뉴스공장", "title_keyword": "김어준의 겸손은힘들다 뉴스공장", "skip_chapters": ["겸손pick", "스포츠공장", "음악회", "오밀희", "겸손공장"],
-                    "skip_topics": "스포츠, 음악·공연, 요리·음식, 패션, 쇼핑·상품 소개, 건축·인테리어"},
-    "noon": {"name": "12시에 만나요", "title_keyword": "12시에 만나요", "skip_chapters": ["방송시작"], "skip_topics": None},
+                    "skip_topics": "스포츠, 음악·공연, 요리·음식, 패션, 쇼핑·상품 소개, 건축·인테리어", "start_hour": 10},
+    "noon": {"name": "12시에 만나요", "title_keyword": "12시에 만나요", "skip_chapters": ["방송시작"], "skip_topics": None, "start_hour": 13},
 }
 KST = timezone(timedelta(hours=9))
 POLL_INTERVAL_SEC = 3 * 60
@@ -192,19 +192,56 @@ def send_telegram(text):
     http_post_json(url, {"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": text, "parse_mode": "HTML", "disable_web_page_preview": True})
 
 
+def now_kst():
+    return datetime.now(KST)
+
+
+def backup_target_date(program_key, now):
+    """예비 실행은 깃허브가 몇 시간씩 늦게 돌린다. 방송 시각 전이면 직전 평일 방송이 맡은 날짜다."""
+    day = now.date()
+    if now.hour < PROGRAMS[program_key]["start_hour"]:
+        day -= timedelta(days=1)
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return day
+
+
+def list_dispatch_runs():
+    url = f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs?event=workflow_dispatch&per_page=30"
+    request = urllib.request.Request(url, headers={"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}", "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.loads(response.read().decode("utf-8"))["workflow_runs"]
+
+
+def dispatched_already(program_key, target_date, runs):
+    """그날(KST) 회사 PC 신호(workflow_dispatch)로 같은 프로그램이 이미 돌았나. 실행 이름 끝이 프로그램 키다."""
+    for run in runs:
+        created = datetime.strptime(run["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).astimezone(KST)
+        if run["event"] == "workflow_dispatch" and run["display_title"].endswith(program_key) and created.date() == target_date:
+            return True
+    return False
+
+
 def main():
     load_dotenv()
     parser = argparse.ArgumentParser()
     parser.add_argument("program", choices=PROGRAMS)
     parser.add_argument("--date", help="YYYY-MM-DD. 지정하면 기다리지 않는다")
     parser.add_argument("--dry-run", action="store_true", help="텔레그램 대신 화면에 출력")
+    parser.add_argument("--backup", action="store_true", help="깃허브 예비 예약 실행: 신호 실행이 있었으면 건너뛰고, 기다리지 않는다")
     args = parser.parse_args()
 
     program = PROGRAMS[args.program]
     target_date = date.fromisoformat(args.date) if args.date else datetime.now(KST).date()
     output = print if args.dry_run else send_telegram
 
-    deadline = time.time() + (MAX_WAIT_SEC if args.date is None else 0)
+    if args.backup:
+        target_date = backup_target_date(args.program, now_kst())
+        if dispatched_already(args.program, target_date, list_dispatch_runs()):
+            print(f"{target_date} {args.program}: 회사 PC 신호로 이미 실행됨, 건너뜀", file=sys.stderr)
+            return
+
+    deadline = time.time() + (MAX_WAIT_SEC if args.date is None and not args.backup else 0)
     last_error = ""
     while True:
         try:
@@ -214,7 +251,12 @@ def main():
         if video:
             break
         if time.time() >= deadline:
-            output(f"📺 {program['name']} {target_date:%Y-%m-%d}\n챕터가 붙은 영상을 찾지 못했습니다.{last_error}")
+            message = f"📺 {program['name']} {target_date:%Y-%m-%d}\n챕터가 붙은 영상을 찾지 못했습니다.{last_error}"
+            # 예비 실행은 영상이 없어도 알리지 않는다(새벽 헛알림 방지)
+            if args.backup:
+                print(message, file=sys.stderr)
+            else:
+                output(message)
             return
         time.sleep(POLL_INTERVAL_SEC)
     print(f"찾음: {video['title']} ({video['id']}), 챕터 {len(video['chapters'])}개", file=sys.stderr)

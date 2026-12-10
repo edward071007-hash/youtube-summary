@@ -1,4 +1,6 @@
 name: 방송 요약
+# 실행 이름 끝에 프로그램 키를 붙인다. 예비(schedule) 실행이 그날 신호 실행이 있었는지 이것으로 확인한다
+run-name: 방송 요약 ${{ github.event.schedule == '15 4 * * 1-5' && 'noon' || inputs.program || 'newsfactory' }}
 
 on:
   schedule:
@@ -15,6 +17,10 @@ on:
         description: "날짜 YYYY-MM-DD (비우면 오늘 영상을 기다림)"
         required: false
 
+permissions:
+  contents: read
+  actions: read   # 예비 실행이 지난 실행 목록을 본다
+
 jobs:
   summarize:
     runs-on: ubuntu-latest
@@ -22,10 +28,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: 요약 후 텔레그램 전송
-        run: python3 summarize.py "$PROGRAM" ${DATE:+--date "$DATE"}
+        run: python3 summarize.py "$PROGRAM" ${DATE:+--date "$DATE"} $BACKUP
         env:
           PROGRAM: ${{ github.event.schedule == '15 4 * * 1-5' && 'noon' || inputs.program || 'newsfactory' }}
           DATE: ${{ inputs.date }}
+          BACKUP: ${{ github.event_name == 'schedule' && '--backup' || '' }}
+          GITHUB_TOKEN: ${{ github.token }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
