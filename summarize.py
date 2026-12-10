@@ -96,6 +96,10 @@ def find_video(program, target_date):
     return None
 
 
+class VideoNotReady(Exception):
+    """방금 올라온 영상을 유튜브가 아직 처리 중이라 Gemini가 읽지 못한다(HTTP 400)."""
+
+
 def call_gemini(body, models):
     """앞 모델부터 시도해 응답 텍스트를 돌려준다."""
     last_error = ""
@@ -109,6 +113,9 @@ def call_gemini(body, models):
                 detail = error.read().decode("utf-8")
                 last_error = f"HTTP {error.code}"
                 print(f"Gemini 오류({model}) HTTP {error.code}: {detail[:500]}", file=sys.stderr)
+                # 영상 처리 전이면 다른 모델도 똑같이 실패하니 바로 알린다(부른 쪽이 기다렸다 다시 시도)
+                if error.code == 400 and "cannot be processed" in detail:
+                    raise VideoNotReady("유튜브가 아직 영상을 처리 중")
                 # 하루 한도면 기다려도 소용없으니 바로 다음 모델로
                 if error.code == 429 and "PerDay" in detail:
                     break
@@ -216,13 +223,22 @@ def main():
     print(f"주제로 뺀 챕터: {sorted(skip_timestamps)}", file=sys.stderr)
 
     summaries = []
+    ready_deadline = time.time() + MAX_WAIT_SEC
     for chapter in video["chapters"]:
         if any(skip in chapter["title"] for skip in program["skip_chapters"]) or chapter["timestamp"] in skip_timestamps:
             continue
-        try:
-            summary = summarize_chapter(program, video, chapter, target_date)
-        except Exception as error:
-            summary = f"(요약 실패: {error}. 영상에서 직접 확인해 주세요)"
+        while True:
+            try:
+                summary = summarize_chapter(program, video, chapter, target_date)
+            except VideoNotReady as error:
+                if time.time() < ready_deadline:
+                    print(f"{error}, {POLL_INTERVAL_SEC // 60}분 뒤 다시 시도", file=sys.stderr)
+                    time.sleep(POLL_INTERVAL_SEC)
+                    continue
+                summary = f"(요약 실패: {error}. 영상에서 직접 확인해 주세요)"
+            except Exception as error:
+                summary = f"(요약 실패: {error}. 영상에서 직접 확인해 주세요)"
+            break
         print(f"요약 완료: {chapter['timestamp']} {chapter['title']}", file=sys.stderr)
         summaries.append((chapter, summary))
 
